@@ -1,0 +1,191 @@
+# =============================================================================
+# rental_property_scd_pipeline -- docker-compose.yaml
+#
+# Airflow 3.x stack (LocalExecutor) that generates a synthetic rental-property
+# snapshot every 2 minutes and uploads it to S3 for the downstream SCD Type 2
+# pipeline (Snowflake).
+#
+# Services, in the order Airflow needs them:
+#   postgres              -> metadata database
+#   airflow-init          -> one-shot setup (migrate DB, create admin user)
+#   airflow-api-server    -> Airflow UI + the Execution API tasks talk to
+#   airflow-scheduler     -> decides what runs when, and (LocalExecutor) runs it
+#   airflow-dag-processor -> parses DAG files so the scheduler doesn't have to
+#   airflow-triggerer     -> handles deferred/async tasks (sensors, etc.)
+#
+# AWS/S3 credentials and bucket name are expected in a `.env` file sitting
+# next to this file (see the AWS_* / S3_* vars below). Docker Compose does
+# NOT inject `.env` values into containers by itself -- it only substitutes
+# ${VARS} that are explicitly referenced here, which is why they're spelled
+# out under x-airflow-common.environment.
+# =============================================================================
+
+x-airflow-common:
+  &airflow-common
+  build: .
+
+  environment:
+    &airflow-common-env
+
+    # --- Core Airflow wiring -------------------------------------------------
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor          # runs tasks in-process on the scheduler; fine for a single-node dev setup
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"           # keep the UI clean, only show our own DAGs
+    AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
+
+    # Where the scheduler/workers send task-execution requests. Every
+    # component that runs tasks (scheduler, triggerer) needs this to reach
+    # the api-server's Execution API.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+
+    # --- Auth secrets ---------------------------------------------------------
+    # Webserver/session secret (Flask cookies for the UI). Unrelated to task auth.
+    AIRFLOW__API__SECRET_KEY: C5q3oUCvc64gEiKHv4xpVg==
+
+    # Execution API JWT signing secret. MUST be identical across every
+    # component (api-server, scheduler, dag-processor, triggerer) -- if left
+    # unset, each container auto-generates its own random secret at startup,
+    # which causes every task to fail with "Signature verification failed".
+    AIRFLOW__API_AUTH__JWT_SECRET: QTOxv4tMAIarx2tjLOKjFvKCWd4jLwY2yxeZak3EmB8
+
+    # --- S3 upload (used by the upload_to_s3 task in rental_property_dag.py) --
+    # Values come from the .env file next to this compose file; boto3 in the
+    # DAG's PythonOperator picks these up automatically as standard AWS env vars.
+    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+    AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION}
+    S3_BUCKET_NAME: ${S3_BUCKET_NAME}
+    S3_KEY_PREFIX: ${S3_KEY_PREFIX:-rental_property_snapshots}
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags        # DAG definitions
+    - ./airflow/logs:/opt/airflow/logs        # task logs, visible on host for debugging
+    - ./:/opt/airflow/project                 # whole repo (simulator/, data/, etc.), read/write
+
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # postgres: Airflow's metadata database (DAG runs, task instances, users,
+  # connections, etc.). Everything else waits for this to be healthy first.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: rental_airflow_postgres
+
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+
+  # ---------------------------------------------------------------------------
+  # airflow-init: one-shot setup container. Runs the DB schema migration and
+  # creates the default admin user, then exits. Other services wait for this
+  # to finish successfully before starting.
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: rental_airflow_init
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Airflow \
+          --lastname Admin \
+          --role Admin \
+          --email admin@example.com || true
+
+
+  # ---------------------------------------------------------------------------
+  # airflow-api-server: serves the web UI (http://localhost:8080) and hosts
+  # the Execution API that the scheduler/triggerer call to start, heartbeat,
+  # and complete task instances.
+  # ---------------------------------------------------------------------------
+  airflow-api-server:
+    <<: *airflow-common
+    container_name: rental_airflow_api
+
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+    ports:
+      - "8080:8080"
+
+    command:
+      - api-server
+
+
+  # ---------------------------------------------------------------------------
+  # airflow-scheduler: the orchestrator. Reads parsed DAGs, decides what's due
+  # to run based on the schedule, and -- because we're on LocalExecutor --
+  # also actually executes the tasks itself (generate_snapshot, upload_to_s3)
+  # in local subprocesses. This is why AWS/S3 env vars matter here in particular.
+  # ---------------------------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: rental_airflow_scheduler
+
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+    command:
+      - scheduler
+
+
+  # ---------------------------------------------------------------------------
+  # airflow-dag-processor: parses DAG Python files into the metadata DB on a
+  # loop, separately from the scheduler. Keeps DAG parsing from blocking or
+  # slowing down scheduling decisions.
+  # ---------------------------------------------------------------------------
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: rental_airflow_dag_processor
+
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+    command:
+      - dag-processor
+
+
+  # ---------------------------------------------------------------------------
+  # airflow-triggerer: runs deferred/async tasks (e.g. sensors that wait
+  # without holding a worker slot). Not actively used by this DAG today, but
+  # required for any future deferrable operators/sensors to work.
+  # ---------------------------------------------------------------------------
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: rental_airflow_triggerer
+
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+    command:
+      - triggerer
+
+
+volumes:
+  postgres_data:

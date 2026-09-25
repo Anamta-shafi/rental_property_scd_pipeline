@@ -3,22 +3,25 @@
 Synthetic real estate listing data generator for the Terraform SCD demo.
 
 Generates N properties once (their static attributes never change), then
-simulates a daily extract for --days days. On each day a random subset of
+simulates an extract for --days days. On each day a random subset of
 properties experience a change to one of the "slowly changing" attributes
 (list_price, status, listing_agent). Each day's file is a FULL snapshot of
 every property's current state on that day -- this mirrors how a real
 source system (an MLS export, a CRM extract, etc.) would land data, and is
 exactly the kind of feed an SCD pipeline is built to consume.
 
-Output: one CSV per day at <out>/properties_YYYYMMDD.csv, all with the same
-column order so Snowflake's external stage can use positional COPY.
+Output: one CSV per invocation at <out>/properties_<snapshot_date>_<HHMMSS>.csv,
+all with the same column order so Snowflake's external stage can use
+positional COPY. The HHMMSS suffix is the wall-clock time the process ran,
+so calling this script repeatedly (e.g. every 2 minutes from an orchestrator)
+always produces a new, distinct file -- nothing is overwritten.
 """
 
 import argparse
 import csv
 import random
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from faker import Faker
 
@@ -132,12 +135,20 @@ def main():
     else:
         start = date.today() - timedelta(days=args.days - 1)
 
+    # Wall-clock time this process actually ran. Used only in the filename,
+    # so repeated invocations on the same calendar day never collide.
+    run_started_at = datetime.now()
+
     properties = [make_property(fake) for _ in range(args.num_properties)]
 
     total_changes = 0
+    file_path = None
     for day_index in range(args.days):
         snapshot_date = start + timedelta(days=day_index)
-        file_path = os.path.join(args.out, f"properties_{snapshot_date.strftime('%Y%m%d')}.csv")
+        file_path = os.path.join(
+            args.out,
+            f"properties_{snapshot_date.strftime('%Y%m%d')}_{run_started_at.strftime('%H%M%S')}.csv",
+        )
 
         # Day 0 is the "as-is" baseline snapshot; mutate from day 1 onward
         if day_index > 0:
@@ -154,8 +165,14 @@ def main():
 
         print(f"Wrote {file_path} ({args.num_properties} properties)")
 
-    print(f"\nDone. {args.days} daily snapshots, {args.num_properties} properties, "
+    print(f"\nDone. {args.days} snapshot(s), {args.num_properties} properties, "
           f"{total_changes} tracked-attribute changes simulated across the run.")
+
+    # Last line of stdout: the exact path of the most recently written file.
+    # Airflow's BashOperator auto-pushes a task's final stdout line to XCom,
+    # so downstream tasks (e.g. an S3 upload) can pick this up with no extra
+    # plumbing -- see rental_property_dag.py's upload_to_s3 task.
+    print(file_path)
 
 
 if __name__ == "__main__":

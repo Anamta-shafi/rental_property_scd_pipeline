@@ -1,0 +1,16 @@
+# Environment / secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Airflow runtime artifacts
+airflow/logs/
+airflow.cfg
+airflow-webserver.pid
+standalone_admin_password.txt
+
+# Generated data
+data/generated/

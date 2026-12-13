@@ -14,3 +14,8 @@ standalone_admin_password.txt
 
 # Generated data
 data/generated/
+
+*.pem.terraform/
+*.tfstate
+*.tfstate.*
+**/.terraform/

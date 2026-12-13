@@ -1,0 +1,11 @@
+# Copy this file to terraform.tfvars and fill in your actual public IP.
+# terraform.tfvars itself should NOT be committed if it ever contains
+# anything sensitive -- this one only has an IP address, but keep the habit.
+
+# Find your public IP with: curl ifconfig.me
+my_ip = "103.31.107.207"
+
+# Optional overrides -- defaults are already sensible:
+# instance_type           = "t3.micro"
+# s3_key_prefix           = "rental_property_snapshots"
+# snapshot_retention_days = 90

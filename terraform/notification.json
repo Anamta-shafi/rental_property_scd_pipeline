@@ -1,0 +1,9 @@
+{
+  "QueueConfigurations": [
+    {
+      "Id": "snowpipe-ingest",
+      "QueueArn": "arn:aws:sqs:us-west-2:635176221661:sf-snowpipe-AIDAZHY3T7POUQZNAU2CR-vUpuqILyA0XVySeMb95ojQ",
+      "Events": ["s3:ObjectCreated:*"]
+    }
+  ]
+}
